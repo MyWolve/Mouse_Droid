@@ -1,18 +1,38 @@
+// HERO / Uno R3 (16 MHz ATmega328P). One L298N per side.
+// Remove both EN jumper caps on each board. Disconnect motor power at reset/upload.
+// D13 is left ENA, so IR feedback must never blink the onboard LED.
+#define NO_LED_FEEDBACK_CODE
 #include <IRremote.hpp>
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+#include <avr/interrupt.h>
+#include <util/atomic.h>
 
-const int F_IN1 = 2;   // L298N-F input 1
-const int F_IN2 = 4;   // L298N-F input 2
-const int F_IN3 = 7;   // L298N-F input 3
-const int F_IN4 = 8;   // L298N-F input 4
-const int F_ENA = 6;   // L298N-F PWM (F1,F2)
-const int F_ENB = 5;   // L298N-F PWM (F3,F4)
+#if !defined(__AVR_ATmega328P__) || F_CPU != 16000000UL
+#error "Select Arduino Uno (16 MHz ATmega328P) for the HERO pin and timer layout."
+#endif
+#if defined(IR_USE_AVR_TIMER1)
+#error "Leave Timer1 for motor PWM. Use the Uno default Timer2 for IRremote."
+#endif
 
-const int R_IN1 = 12;  // L298N-R input A
-const int R_IN2 = 13;  // L298N-R input B
-const int R_IN3 = A5;  // L298N-R input C
-const int R_IN4 = A4;  // L298N-R input D
-const int R_ENA = 9;   // L298N-R PWM (R1,R2)
-const int R_ENB = 10;  // L298N-R PWM (R3,R4)
+// Right D2..D7 = ENA, IN1, IN2, IN3, IN4, ENB.
+// Left D8..D13 = ENB, IN4, IN3, IN2, IN1, ENA.
+const uint8_t RIGHT_ENA = 2, RIGHT_ENB = 7;
+const uint8_t LEFT_ENA = 13, LEFT_ENB = 8;
+const uint8_t ENABLES[] = {RIGHT_ENA, RIGHT_ENB, LEFT_ENA, LEFT_ENB};
+
+struct Motor {
+  uint8_t first, second;  // IN1/IN2 on A, IN3/IN4 on B
+  bool forwardOnFirst;    // Flip only this flag if a wheel runs backwards.
+};
+
+// Keep the original sketch's polarity for each wheel. Check with wheels raised.
+const Motor LEFT_A  = {12, 11, false};  // front left
+const Motor LEFT_B  = {10,  9, true};   // rear left
+const Motor RIGHT_A = { 3,  4, false};  // rear right
+const Motor RIGHT_B = { 5,  6, false};  // front right
+const Motor MOTORS[] = {LEFT_A, LEFT_B, RIGHT_A, RIGHT_B};
 
 const int IR_PIN = A0; // KY-022 signal pin
 
@@ -53,6 +73,17 @@ int targetSpeed  = DEFAULT_SPEED;
 unsigned long brakeStartMs = 0;
 unsigned long lastRampMs   = 0;
 
+void handleIR();
+void handleSerial();
+void updateDrive();
+void commandFWD();
+void commandREV();
+void commandLeft();
+void commandRight();
+void commandSTOP();
+void commandSpeed(int s);
+void setMotor(const Motor &motor, bool forward);
+void activate(DriveState next, bool leftForward, bool rightForward);
 void activateFWD();
 void activateREV();
 void activateLeft();
@@ -62,21 +93,88 @@ void applyBrake();
 void allLow();
 void applySpeed();
 
+// ---- Shared software PWM on the four enable pins ----
+// Timer1 CTC at 2 MHz. Compare A starts each 4 ms period. Compare B ends
+// the pulse. The pins change in two masked writes, leaving serial and INs alone.
+// Timer0 remains available for millis() and Timer2 for the IR receiver.
+const uint16_t PERIOD_TICKS = 8000;
+const uint8_t RIGHT_MASK = _BV(PD2) | _BV(PD7);
+const uint8_t LEFT_MASK  = _BV(PB5) | _BV(PB0);
+static_assert(RIGHT_ENA == 2 && RIGHT_ENB == 7 && LEFT_ENA == 13 && LEFT_ENB == 8,
+              "Update port masks if changing enable pins");
+volatile uint16_t highTicks = 0;
+
+// Called only from an ISR or with interrupts masked.
+void disableBridges() {
+  PORTD &= ~RIGHT_MASK;
+  PORTB &= ~LEFT_MASK;
+}
+
+ISR(TIMER1_COMPA_vect) {
+  const uint16_t ticks = highTicks;
+  TIMSK1 = _BV(OCIE1A);
+  if (ticks == 0) {
+    disableBridges();
+    return;
+  }
+  if (ticks < PERIOD_TICKS) {
+    OCR1B = ticks - 1;
+    TIFR1 = _BV(OCF1B);  // Discard a stale compare flag.
+    // Skip a missed pulse rather than holding a tiny duty high all period.
+    if (TCNT1 >= OCR1B) {
+      disableBridges();
+      return;
+    }
+    TIMSK1 |= _BV(OCIE1B);
+  }
+  PORTD |= RIGHT_MASK;
+  PORTB |= LEFT_MASK;
+}
+
+ISR(TIMER1_COMPB_vect) {
+  disableBridges();
+}
+
+void beginMotorPwm() {
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    TCCR1B = 0;
+    TCCR1A = 0;
+    TCNT1 = 0;
+    OCR1A = PERIOD_TICKS - 1;
+    highTicks = 0;
+    disableBridges();
+    TIFR1 = _BV(OCF1A) | _BV(OCF1B);
+    TIMSK1 = _BV(OCIE1A);
+    TCCR1B = _BV(WGM12) | _BV(CS11);  // CTC, clock / 8
+  }
+}
+
+void applySpeed() {
+  const uint16_t ticks = (uint32_t(currentSpeed) * PERIOD_TICKS + 127) / 255;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    highTicks = ticks;
+    if (ticks == 0) {
+      TIMSK1 = _BV(OCIE1A);
+      disableBridges();  // Disable immediately before any direction change.
+    }
+  }
+}
+
 void setup() {
-  Serial.begin(9600);
-
-  int motorPins[] = {F_IN1, F_IN2, F_IN3, F_IN4, R_IN1, R_IN2, R_IN3, R_IN4};
-  int pwmPins[]   = {F_ENA, F_ENB, R_ENA, R_ENB};
-  for (int i = 0; i < 8; i++) pinMode(motorPins[i], OUTPUT);
-  for (int i = 0; i < 4; i++) pinMode(pwmPins[i],   OUTPUT);
-
+  for (uint8_t pin : ENABLES) {
+    digitalWrite(pin, LOW);
+    pinMode(pin, OUTPUT);
+  }
+  for (const Motor &motor : MOTORS) {
+    pinMode(motor.first, OUTPUT);
+    pinMode(motor.second, OUTPUT);
+  }
   allLow();
-  applySpeed();
+  beginMotorPwm();
+  Serial.begin(9600);
+  IrReceiver.begin(IR_PIN);
 
-  // DISABLE_LED_FEEDBACK: pin 13 is R_IN2, so we cannot let IRremote toggle it
-  IrReceiver.begin(IR_PIN, DISABLE_LED_FEEDBACK);
-
-  Serial.println("Ready. IR active. Serial: FWD | REV | LEFT | RIGHT | STOP | SPEED <0-255>");
+  Serial.println(F("Ready. Send FWD | REV | LEFT | RIGHT | STOP | SPEED <0-255> with CR or LF."));
 }
 
 void loop() {
@@ -107,73 +205,97 @@ void handleIR() {
 
 // ---- Serial input ----
 
+// A partial serial line must not delay IR STOP or the brake ramp.
 void handleSerial() {
-  if (!Serial.available()) return;
-  String cmd = Serial.readStringUntil('\n');
-  cmd.trim();
-  cmd.toUpperCase();
+  static char cmd[24];
+  static uint8_t length = 0;
+  static bool overflow = false;
 
-  if      (cmd == "FWD")             commandFWD();
-  else if (cmd == "REV")             commandREV();
-  else if (cmd == "LEFT")            commandLeft();
-  else if (cmd == "RIGHT")           commandRight();
-  else if (cmd == "STOP")            commandSTOP();
-  else if (cmd.startsWith("SPEED ")) commandSpeed(cmd.substring(6).toInt());
-  else Serial.println("Unknown. Use: FWD | REV | LEFT | RIGHT | STOP | SPEED <0-255>");
+  if (!Serial.available()) return;
+  const int ch = Serial.read();
+  if (ch < 0) return;
+  if (ch != '\n' && ch != '\r') {
+    if (length == 0 && isspace(ch)) return;
+    if (length < sizeof(cmd) - 1 && ch != 0) cmd[length++] = toupper(ch);
+    else overflow = true;
+    return;
+  }
+
+  while (length && cmd[length - 1] == ' ') --length;
+  cmd[length] = '\0';
+  length = 0;
+  if (overflow) {
+    overflow = false;
+    Serial.println(F("Invalid command"));
+    return;
+  }
+  if (!cmd[0]) return;
+
+  if      (!strcmp(cmd, "FWD"))   commandFWD();
+  else if (!strcmp(cmd, "REV"))   commandREV();
+  else if (!strcmp(cmd, "LEFT"))  commandLeft();
+  else if (!strcmp(cmd, "RIGHT")) commandRight();
+  else if (!strcmp(cmd, "STOP"))  commandSTOP();
+  else if (!strncmp(cmd, "SPEED ", 6)) {
+    char *end;
+    const long speed = strtol(cmd + 6, &end, 10);
+    if (end != cmd + 6 && !*end && speed >= 0 && speed <= 255) commandSpeed(speed);
+    else Serial.println(F("Use SPEED 0-255"));
+  } else Serial.println(F("Unknown. Use FWD | REV | LEFT | RIGHT | STOP | SPEED <0-255>"));
 }
 
 // ---- Command handlers ----
 
 // Returns true if driveState is a mid-brake transition
-static bool isBraking() {
+bool isBraking() {
   return driveState == STATE_BRAKING_TO_FWD  || driveState == STATE_BRAKING_TO_REV  ||
          driveState == STATE_BRAKING_TO_LEFT || driveState == STATE_BRAKING_TO_RIGHT ||
          driveState == STATE_BRAKING_TO_STOP;
 }
 
 void commandFWD() {
-  if (driveState == STATE_FWD)     { Serial.println("Already FWD"); return; }
+  if (driveState == STATE_FWD)     { Serial.println(F("Already FWD")); return; }
   if (driveState == STATE_STOPPED) { activateFWD(); }
   else if (isBraking())            { driveState = STATE_BRAKING_TO_FWD; }
   else                             { startBraking(STATE_BRAKING_TO_FWD); }
-  Serial.println("CMD: FWD");
+  Serial.println(F("CMD: FWD"));
 }
 
 void commandREV() {
-  if (driveState == STATE_REV)     { Serial.println("Already REV"); return; }
+  if (driveState == STATE_REV)     { Serial.println(F("Already REV")); return; }
   if (driveState == STATE_STOPPED) { activateREV(); }
   else if (isBraking())            { driveState = STATE_BRAKING_TO_REV; }
   else                             { startBraking(STATE_BRAKING_TO_REV); }
-  Serial.println("CMD: REV");
+  Serial.println(F("CMD: REV"));
 }
 
 void commandLeft() {
-  if (driveState == STATE_LEFT)    { Serial.println("Already LEFT"); return; }
+  if (driveState == STATE_LEFT)    { Serial.println(F("Already LEFT")); return; }
   if (driveState == STATE_STOPPED) { activateLeft(); }
   else if (isBraking())            { driveState = STATE_BRAKING_TO_LEFT; }
   else                             { startBraking(STATE_BRAKING_TO_LEFT); }
-  Serial.println("CMD: LEFT");
+  Serial.println(F("CMD: LEFT"));
 }
 
 void commandRight() {
-  if (driveState == STATE_RIGHT)   { Serial.println("Already RIGHT"); return; }
+  if (driveState == STATE_RIGHT)   { Serial.println(F("Already RIGHT")); return; }
   if (driveState == STATE_STOPPED) { activateRight(); }
   else if (isBraking())            { driveState = STATE_BRAKING_TO_RIGHT; }
   else                             { startBraking(STATE_BRAKING_TO_RIGHT); }
-  Serial.println("CMD: RIGHT");
+  Serial.println(F("CMD: RIGHT"));
 }
 
 void commandSTOP() {
-  if (driveState == STATE_STOPPED) { Serial.println("Already stopped"); return; }
+  if (driveState == STATE_STOPPED) { Serial.println(F("Already stopped")); return; }
   if (isBraking())                 { driveState = STATE_BRAKING_TO_STOP; }
   else                             { startBraking(STATE_BRAKING_TO_STOP); }
-  Serial.println("CMD: STOP");
+  Serial.println(F("CMD: STOP"));
 }
 
 void commandSpeed(int s) {
   // Motors may not respond below ~100 PWM due to gear friction
   targetSpeed = constrain(s, 0, 255);
-  Serial.print("Target speed: "); Serial.println(targetSpeed);
+  Serial.print(F("Target speed: ")); Serial.println(targetSpeed);
 }
 
 // ---- State machine ----
@@ -190,7 +312,7 @@ void updateDrive() {
       if (now - lastRampMs >= RAMP_MS) {
         lastRampMs = now;
         if      (currentSpeed < targetSpeed) currentSpeed = min(currentSpeed + RAMP_STEP, targetSpeed);
-        else if (currentSpeed > targetSpeed) currentSpeed = max(currentSpeed - RAMP_STEP, 0);
+        else if (currentSpeed > targetSpeed) currentSpeed = max(currentSpeed - RAMP_STEP, targetSpeed);
         applySpeed();
       }
       break;
@@ -200,7 +322,6 @@ void updateDrive() {
     case STATE_BRAKING_TO_LEFT:
     case STATE_BRAKING_TO_RIGHT:
     case STATE_BRAKING_TO_STOP:
-      applyBrake();
       if (now - lastRampMs >= RAMP_MS && currentSpeed > 0) {
         lastRampMs = now;
         currentSpeed = max(currentSpeed - RAMP_STEP, 0);
@@ -211,7 +332,7 @@ void updateDrive() {
         else if (driveState == STATE_BRAKING_TO_REV)   activateREV();
         else if (driveState == STATE_BRAKING_TO_LEFT)  activateLeft();
         else if (driveState == STATE_BRAKING_TO_RIGHT) activateRight();
-        else { allLow(); driveState = STATE_STOPPED; Serial.println("Stopped."); }
+        else { allLow(); driveState = STATE_STOPPED; Serial.println(F("Stopped.")); }
       }
       break;
 
@@ -229,71 +350,53 @@ void startBraking(DriveState next) {
   applyBrake();
 }
 
-void activateFWD() {
-  allLow();
-  digitalWrite(F_IN2, HIGH);
-  digitalWrite(F_IN4, HIGH);
-  digitalWrite(R_IN1, HIGH);
-  digitalWrite(R_IN4, HIGH);
-  driveState = STATE_FWD;
+void setMotor(const Motor &motor, bool forward) {
+  const bool firstHigh = (forward == motor.forwardOnFirst);
+  digitalWrite(motor.first, firstHigh ? HIGH : LOW);
+  digitalWrite(motor.second, firstHigh ? LOW : HIGH);
+}
+
+// The state machine reaches this point only with all four enables low.
+void activate(DriveState next, bool leftForward, bool rightForward) {
+  setMotor(LEFT_A, leftForward);
+  setMotor(LEFT_B, leftForward);
+  setMotor(RIGHT_A, rightForward);
+  setMotor(RIGHT_B, rightForward);
+  driveState = next;
   lastRampMs = millis();
-  Serial.println("Running FWD.");
+}
+
+void activateFWD() {
+  activate(STATE_FWD, true, true);
+  Serial.println(F("Running FWD."));
 }
 
 void activateREV() {
-  allLow();
-  digitalWrite(F_IN1, HIGH);
-  digitalWrite(F_IN3, HIGH);
-  digitalWrite(R_IN2, HIGH);
-  digitalWrite(R_IN3, HIGH);
-  driveState = STATE_REV;
-  lastRampMs = millis();
-  Serial.println("Running REV.");
+  activate(STATE_REV, false, false);
+  Serial.println(F("Running REV."));
 }
 
-// LEFT/RIGHT assume Motor A (IN1/IN2) = left side, Motor B (IN3/IN4) = right side.
-// If the droid turns the wrong way, swap activateLeft() and activateRight() pin sets.
 void activateLeft() {
-  allLow();
-  digitalWrite(F_IN1, HIGH); // Front-left  REV
-  digitalWrite(F_IN4, HIGH); // Front-right FWD
-  digitalWrite(R_IN2, HIGH); // Rear-left   REV
-  digitalWrite(R_IN4, HIGH); // Rear-right  FWD
-  driveState = STATE_LEFT;
-  lastRampMs = millis();
-  Serial.println("Running LEFT.");
+  activate(STATE_LEFT, false, true);
+  Serial.println(F("Running LEFT."));
 }
 
 void activateRight() {
-  allLow();
-  digitalWrite(F_IN2, HIGH); // Front-left  FWD
-  digitalWrite(F_IN3, HIGH); // Front-right REV
-  digitalWrite(R_IN1, HIGH); // Rear-left   FWD
-  digitalWrite(R_IN3, HIGH); // Rear-right  REV
-  driveState = STATE_RIGHT;
-  lastRampMs = millis();
-  Serial.println("Running RIGHT.");
+  activate(STATE_RIGHT, true, false);
+  Serial.println(F("Running RIGHT."));
 }
 
-// Short-brake: both INs HIGH per motor pair short-circuits the terminals,
-// using back-EMF to resist rotation faster than coasting.
+// Equal HIGH inputs brake each enabled bridge while the duty ramps down.
 void applyBrake() {
-  digitalWrite(F_IN1, HIGH); digitalWrite(F_IN2, HIGH);
-  digitalWrite(F_IN3, HIGH); digitalWrite(F_IN4, HIGH);
-  digitalWrite(R_IN1, HIGH); digitalWrite(R_IN2, HIGH);
-  digitalWrite(R_IN3, HIGH); digitalWrite(R_IN4, HIGH);
+  for (const Motor &motor : MOTORS) {
+    digitalWrite(motor.first, HIGH);
+    digitalWrite(motor.second, HIGH);
+  }
 }
 
 void allLow() {
-  digitalWrite(F_IN1, LOW); digitalWrite(F_IN2, LOW);
-  digitalWrite(F_IN3, LOW); digitalWrite(F_IN4, LOW);
-  digitalWrite(R_IN1, LOW); digitalWrite(R_IN2, LOW);
-  digitalWrite(R_IN3, LOW); digitalWrite(R_IN4, LOW);
-}
-
-void applySpeed() {
-  analogWrite(F_ENA, currentSpeed);
-  analogWrite(F_ENB, currentSpeed);
-  analogWrite(R_ENA, currentSpeed);
-  analogWrite(R_ENB, currentSpeed);
+  for (const Motor &motor : MOTORS) {
+    digitalWrite(motor.first, LOW);
+    digitalWrite(motor.second, LOW);
+  }
 }

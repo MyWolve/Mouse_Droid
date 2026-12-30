@@ -7,15 +7,22 @@
 //   KY-022 VCC → 5V
 //
 // Open Serial Monitor at 9600 baud and point a remote at the sensor.
-// The built-in LED (pin 13) will blink on each received burst.
+// Disconnect motor power for this test. D13 is left ENA on the sled.
+// Keep all motor signals LOW and report reception only over serial.
 
+#define NO_LED_FEEDBACK_CODE
 #include <IRremote.hpp>
 
 const int IR_PIN = A0;
 
 void setup() {
+  // Both six-wire ribbons occupy D2 through D13, including all four enables.
+  for (uint8_t pin = 2; pin <= 13; ++pin) {
+    digitalWrite(pin, LOW);
+    pinMode(pin, OUTPUT);
+  }
   Serial.begin(9600);
-  IrReceiver.begin(IR_PIN, ENABLE_LED_FEEDBACK);
+  IrReceiver.begin(IR_PIN);
   Serial.println("KY-022 ready. Point a remote at the sensor and press a button.");
   Serial.println("------------------------------------------------------------------");
 }
