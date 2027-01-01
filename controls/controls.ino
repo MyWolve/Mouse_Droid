@@ -1,299 +1,509 @@
+
 #include <IRremote.hpp>
 
-const int F_IN1 = 2;   // L298N-F input 1
-const int F_IN2 = 4;   // L298N-F input 2
-const int F_IN3 = 7;   // L298N-F input 3
-const int F_IN4 = 8;   // L298N-F input 4
-const int F_ENA = 6;   // L298N-F PWM (F1,F2)
-const int F_ENB = 5;   // L298N-F PWM (F3,F4)
+// ==================================================
+// MOTOR CONFIGURATION
+// ==================================================
 
-const int R_IN1 = 12;  // L298N-R input A
-const int R_IN2 = 13;  // L298N-R input B
-const int R_IN3 = A5;  // L298N-R input C
-const int R_IN4 = A4;  // L298N-R input D
-const int R_ENA = 9;   // L298N-R PWM (R1,R2)
-const int R_ENB = 10;  // L298N-R PWM (R3,R4)
+struct Motor {
+  uint8_t en;
+  uint8_t in1;
+  uint8_t in2;
+  bool inverted;
 
-const int IR_PIN = A0; // KY-022 signal pin
-
-// IR command codes (NEC protocol, command byte)
-const uint8_t IR_FWD   = 0x18;
-const uint8_t IR_REV   = 0x52;
-const uint8_t IR_LEFT  = 0x08;
-const uint8_t IR_RIGHT = 0x5A;
-const uint8_t IR_STOP  = 0x1C;
-
-// --- Tuning ---
-// BRAKE_MS:  hold active brake this long before switching direction.
-//            Increase if the droid lurches on reversal; decrease if it hesitates.
-// RAMP_STEP / RAMP_MS: PWM units changed every RAMP_MS ms.
-//            Lower RAMP_STEP or higher RAMP_MS = smoother but slower transitions.
-// DEFAULT_SPEED: starting speed on first move command (motors need ~100+ to overcome friction).
-const unsigned long BRAKE_MS      = 80;
-const int           RAMP_STEP     = 8;
-const unsigned long RAMP_MS       = 15;
-const int           DEFAULT_SPEED = 150;
-
-enum DriveState {
-  STATE_STOPPED,
-  STATE_FWD,
-  STATE_REV,
-  STATE_LEFT,
-  STATE_RIGHT,
-  STATE_BRAKING_TO_FWD,
-  STATE_BRAKING_TO_REV,
-  STATE_BRAKING_TO_LEFT,
-  STATE_BRAKING_TO_RIGHT,
-  STATE_BRAKING_TO_STOP
+  int current;
+  int target;
 };
 
-DriveState driveState = STATE_STOPPED;
-int currentSpeed = 0;
-int targetSpeed  = DEFAULT_SPEED;
-unsigned long brakeStartMs = 0;
-unsigned long lastRampMs   = 0;
+// Format:
+// EN, IN1, IN2, inverted, current, target
 
-void activateFWD();
-void activateREV();
-void activateLeft();
-void activateRight();
-void startBraking(DriveState next);
-void applyBrake();
-void allLow();
-void applySpeed();
+// PORT (LEFT) L298N
+Motor FL = {2, 3, 4, true, 0, 0};
+Motor RL = {7, 5, 6, true, 0, 0};
 
-void setup() {
-  Serial.begin(9600);
+// STARBOARD (RIGHT) L298N
+Motor FR = {13, 12, 11, false, 0, 0};
+Motor RR = {8, 10, 9, true, 0, 0};
 
-  int motorPins[] = {F_IN1, F_IN2, F_IN3, F_IN4, R_IN1, R_IN2, R_IN3, R_IN4};
-  int pwmPins[]   = {F_ENA, F_ENB, R_ENA, R_ENB};
-  for (int i = 0; i < 8; i++) pinMode(motorPins[i], OUTPUT);
-  for (int i = 0; i < 4; i++) pinMode(pwmPins[i],   OUTPUT);
+Motor* motors[] = {&FL, &RL, &FR, &RR};
 
-  allLow();
-  applySpeed();
+const int MOTOR_COUNT = 4;
 
-  // DISABLE_LED_FEEDBACK: pin 13 is R_IN2, so we cannot let IRremote toggle it
-  IrReceiver.begin(IR_PIN, DISABLE_LED_FEEDBACK);
+// ==================================================
+// IR REMOTE CONFIGURATION
+// ==================================================
 
-  Serial.println("Ready. IR active. Serial: FWD | REV | LEFT | RIGHT | STOP | SPEED <0-255>");
+const int IR_PIN = A0;
+
+// Corrected movement commands
+const uint8_t IR_FWD   = 0x5A;
+const uint8_t IR_REV   = 0x08;
+const uint8_t IR_LEFT  = 0x52;
+const uint8_t IR_RIGHT = 0x18;
+const uint8_t IR_STOP  = 0x1C;
+
+// Dedicated Up / Down speed buttons
+const uint8_t IR_SPEED_UP   = 0x09;
+const uint8_t IR_SPEED_DOWN = 0x07;
+
+// ==================================================
+// TUNING
+// ==================================================
+
+const int DEFAULT_SPEED = 180;
+const int SPEED_STEP = 15;
+
+const int MIN_SPEED = 0;
+const int MAX_SPEED = 255;
+
+// Software PWM: 500 Hz
+const unsigned long PWM_PERIOD_US = 2000;
+
+// Acceleration and deceleration
+const unsigned long RAMP_MS = 10;
+const int RAMP_STEP = 10;
+
+// ==================================================
+// GLOBAL STATE
+// ==================================================
+
+int driveSpeed = DEFAULT_SPEED;
+
+int leftDirection = 0;
+int rightDirection = 0;
+
+unsigned long lastRampMs = 0;
+unsigned long pwmStartUs = 0;
+
+char serialBuffer[32];
+uint8_t serialIndex = 0;
+bool serialOverflow = false;
+
+// ==================================================
+// MOTOR INITIALIZATION
+// ==================================================
+
+void initMotor(Motor &m) {
+  pinMode(m.en, OUTPUT);
+  digitalWrite(m.en, LOW);
+
+  pinMode(m.in1, OUTPUT);
+  pinMode(m.in2, OUTPUT);
+
+  digitalWrite(m.in1, LOW);
+  digitalWrite(m.in2, LOW);
 }
 
-void loop() {
-  handleIR();
-  handleSerial();
-  updateDrive();
+// ==================================================
+// MOTOR DIRECTION
+// ==================================================
+
+int signOf(int value) {
+  return (value > 0) - (value < 0);
 }
 
-// ---- IR input ----
+void setMotorDirection(Motor &m, int direction) {
 
-void handleIR() {
-  if (!IrReceiver.decode()) return;
+  // Disable output before changing direction.
+  digitalWrite(m.en, LOW);
 
-  // Ignore repeat signals — speed control via IR to be added later
-  if (!(IrReceiver.decodedIRData.flags & IRDATA_FLAGS_IS_REPEAT)) {
-    switch (IrReceiver.decodedIRData.command) {
-      case IR_FWD:   commandFWD();   break;
-      case IR_REV:   commandREV();   break;
-      case IR_LEFT:  commandLeft();  break;
-      case IR_RIGHT: commandRight(); break;
-      case IR_STOP:  commandSTOP();  break;
-      default: break;
-    }
+  if (m.inverted) {
+    direction = -direction;
   }
 
-  IrReceiver.resume();
+  if (direction > 0) {
+    digitalWrite(m.in1, HIGH);
+    digitalWrite(m.in2, LOW);
+  }
+  else if (direction < 0) {
+    digitalWrite(m.in1, LOW);
+    digitalWrite(m.in2, HIGH);
+  }
+  else {
+    digitalWrite(m.in1, LOW);
+    digitalWrite(m.in2, LOW);
+  }
 }
 
-// ---- Serial input ----
+// ==================================================
+// SOFTWARE PWM
+// ==================================================
 
-void handleSerial() {
-  if (!Serial.available()) return;
-  String cmd = Serial.readStringUntil('\n');
-  cmd.trim();
-  cmd.toUpperCase();
+void updatePWM() {
+  unsigned long now = micros();
+  unsigned long elapsed = now - pwmStartUs;
 
-  if      (cmd == "FWD")             commandFWD();
-  else if (cmd == "REV")             commandREV();
-  else if (cmd == "LEFT")            commandLeft();
-  else if (cmd == "RIGHT")           commandRight();
-  else if (cmd == "STOP")            commandSTOP();
-  else if (cmd.startsWith("SPEED ")) commandSpeed(cmd.substring(6).toInt());
-  else Serial.println("Unknown. Use: FWD | REV | LEFT | RIGHT | STOP | SPEED <0-255>");
+  if (elapsed >= PWM_PERIOD_US) {
+    pwmStartUs +=
+      (elapsed / PWM_PERIOD_US) * PWM_PERIOD_US;
+
+    elapsed = now - pwmStartUs;
+  }
+
+  for (int i = 0; i < MOTOR_COUNT; i++) {
+    Motor &m = *motors[i];
+
+    int duty = abs(m.current);
+
+    if (duty == 0) {
+      digitalWrite(m.en, LOW);
+    }
+    else if (duty >= 255) {
+      digitalWrite(m.en, HIGH);
+    }
+    else {
+      unsigned long onTime =
+        (unsigned long)duty * PWM_PERIOD_US / 255;
+
+      digitalWrite(
+        m.en,
+        elapsed < onTime ? HIGH : LOW
+      );
+    }
+  }
 }
 
-// ---- Command handlers ----
+// ==================================================
+// ACCELERATION / DECELERATION
+// ==================================================
 
-// Returns true if driveState is a mid-brake transition
-static bool isBraking() {
-  return driveState == STATE_BRAKING_TO_FWD  || driveState == STATE_BRAKING_TO_REV  ||
-         driveState == STATE_BRAKING_TO_LEFT || driveState == STATE_BRAKING_TO_RIGHT ||
-         driveState == STATE_BRAKING_TO_STOP;
+void updateRamp() {
+  unsigned long now = millis();
+
+  if (now - lastRampMs < RAMP_MS) {
+    return;
+  }
+
+  lastRampMs = now;
+
+  for (int i = 0; i < MOTOR_COUNT; i++) {
+    Motor &m = *motors[i];
+
+    int previous = m.current;
+    int desired = m.target;
+
+    // Decelerate to zero before reversing.
+    if (m.current != 0 &&
+        signOf(m.current) != signOf(desired)) {
+      desired = 0;
+    }
+
+    if (m.current < desired) {
+      m.current = min(
+        m.current + RAMP_STEP,
+        desired
+      );
+    }
+    else if (m.current > desired) {
+      m.current = max(
+        m.current - RAMP_STEP,
+        desired
+      );
+    }
+
+    // Update physical motor direction only
+    // when its signed speed changes direction.
+    if (signOf(previous) != signOf(m.current)) {
+      setMotorDirection(m, signOf(m.current));
+    }
+  }
 }
 
-void commandFWD() {
-  if (driveState == STATE_FWD)     { Serial.println("Already FWD"); return; }
-  if (driveState == STATE_STOPPED) { activateFWD(); }
-  else if (isBraking())            { driveState = STATE_BRAKING_TO_FWD; }
-  else                             { startBraking(STATE_BRAKING_TO_FWD); }
-  Serial.println("CMD: FWD");
+// ==================================================
+// DIFFERENTIAL DRIVE
+// ==================================================
+
+void updateTargets() {
+  FL.target = leftDirection * driveSpeed;
+  RL.target = leftDirection * driveSpeed;
+
+  FR.target = rightDirection * driveSpeed;
+  RR.target = rightDirection * driveSpeed;
 }
 
-void commandREV() {
-  if (driveState == STATE_REV)     { Serial.println("Already REV"); return; }
-  if (driveState == STATE_STOPPED) { activateREV(); }
-  else if (isBraking())            { driveState = STATE_BRAKING_TO_REV; }
-  else                             { startBraking(STATE_BRAKING_TO_REV); }
-  Serial.println("CMD: REV");
+void drive(int left, int right) {
+  leftDirection = left;
+  rightDirection = right;
+
+  updateTargets();
 }
 
-void commandLeft() {
-  if (driveState == STATE_LEFT)    { Serial.println("Already LEFT"); return; }
-  if (driveState == STATE_STOPPED) { activateLeft(); }
-  else if (isBraking())            { driveState = STATE_BRAKING_TO_LEFT; }
-  else                             { startBraking(STATE_BRAKING_TO_LEFT); }
+void forward() {
+  drive(1, 1);
+  Serial.println("CMD: FORWARD");
+}
+
+void reverse() {
+  drive(-1, -1);
+  Serial.println("CMD: REVERSE");
+}
+
+void turnLeft() {
+  drive(-1, 1);
   Serial.println("CMD: LEFT");
 }
 
-void commandRight() {
-  if (driveState == STATE_RIGHT)   { Serial.println("Already RIGHT"); return; }
-  if (driveState == STATE_STOPPED) { activateRight(); }
-  else if (isBraking())            { driveState = STATE_BRAKING_TO_RIGHT; }
-  else                             { startBraking(STATE_BRAKING_TO_RIGHT); }
+void turnRight() {
+  drive(1, -1);
   Serial.println("CMD: RIGHT");
 }
 
-void commandSTOP() {
-  if (driveState == STATE_STOPPED) { Serial.println("Already stopped"); return; }
-  if (isBraking())                 { driveState = STATE_BRAKING_TO_STOP; }
-  else                             { startBraking(STATE_BRAKING_TO_STOP); }
+void stopDrive() {
+  leftDirection = 0;
+  rightDirection = 0;
+
+  // Immediately disable all motor outputs.
+  for (int i = 0; i < MOTOR_COUNT; i++) {
+    Motor &m = *motors[i];
+
+    m.current = 0;
+    m.target = 0;
+
+    setMotorDirection(m, 0);
+  }
+
   Serial.println("CMD: STOP");
 }
 
-void commandSpeed(int s) {
-  // Motors may not respond below ~100 PWM due to gear friction
-  targetSpeed = constrain(s, 0, 255);
-  Serial.print("Target speed: "); Serial.println(targetSpeed);
+// ==================================================
+// SPEED CONTROL
+// ==================================================
+
+void setSpeed(int speed) {
+  driveSpeed = constrain(
+    speed,
+    MIN_SPEED,
+    MAX_SPEED
+  );
+
+  // Preserve the current movement direction.
+  updateTargets();
+
+  Serial.print("SPEED: ");
+  Serial.print(driveSpeed);
+  Serial.print(" / 255 (");
+  Serial.print(driveSpeed * 100L / 255);
+  Serial.println("%)");
 }
 
-// ---- State machine ----
+void increaseSpeed() {
+  setSpeed(driveSpeed + SPEED_STEP);
+}
 
-void updateDrive() {
-  unsigned long now = millis();
+void decreaseSpeed() {
+  setSpeed(driveSpeed - SPEED_STEP);
+}
 
-  switch (driveState) {
+// ==================================================
+// IR INPUT
+// ==================================================
 
-    case STATE_FWD:
-    case STATE_REV:
-    case STATE_LEFT:
-    case STATE_RIGHT:
-      if (now - lastRampMs >= RAMP_MS) {
-        lastRampMs = now;
-        if      (currentSpeed < targetSpeed) currentSpeed = min(currentSpeed + RAMP_STEP, targetSpeed);
-        else if (currentSpeed > targetSpeed) currentSpeed = max(currentSpeed - RAMP_STEP, 0);
-        applySpeed();
-      }
+void handleIR() {
+  if (!IrReceiver.decode()) {
+    return;
+  }
+
+  uint16_t command =
+    IrReceiver.decodedIRData.command;
+
+  bool repeat =
+    IrReceiver.decodedIRData.flags &
+    IRDATA_FLAGS_IS_REPEAT;
+
+  bool valid =
+    IrReceiver.decodedIRData.protocol == NEC;
+
+  IrReceiver.resume();
+
+  // One action per physical button press.
+  if (repeat || !valid) {
+    return;
+  }
+
+  Serial.print("IR command: 0x");
+  Serial.println(command, HEX);
+
+  switch (command) {
+
+    // ------------------------------
+    // Movement
+    // ------------------------------
+
+    case IR_FWD:
+      forward();
       break;
 
-    case STATE_BRAKING_TO_FWD:
-    case STATE_BRAKING_TO_REV:
-    case STATE_BRAKING_TO_LEFT:
-    case STATE_BRAKING_TO_RIGHT:
-    case STATE_BRAKING_TO_STOP:
-      applyBrake();
-      if (now - lastRampMs >= RAMP_MS && currentSpeed > 0) {
-        lastRampMs = now;
-        currentSpeed = max(currentSpeed - RAMP_STEP, 0);
-        applySpeed();
-      }
-      if (now - brakeStartMs >= BRAKE_MS && currentSpeed == 0) {
-        if      (driveState == STATE_BRAKING_TO_FWD)   activateFWD();
-        else if (driveState == STATE_BRAKING_TO_REV)   activateREV();
-        else if (driveState == STATE_BRAKING_TO_LEFT)  activateLeft();
-        else if (driveState == STATE_BRAKING_TO_RIGHT) activateRight();
-        else { allLow(); driveState = STATE_STOPPED; Serial.println("Stopped."); }
-      }
+    case IR_REV:
+      reverse();
       break;
 
-    case STATE_STOPPED:
+    case IR_LEFT:
+      turnLeft();
+      break;
+
+    case IR_RIGHT:
+      turnRight();
+      break;
+
+    case IR_STOP:
+      stopDrive();
+      break;
+
+    // ------------------------------
+    // Speed adjustment
+    // ------------------------------
+
+    case IR_SPEED_UP:
+      increaseSpeed();
+      break;
+
+    case IR_SPEED_DOWN:
+      decreaseSpeed();
+      break;
+
+    default:
+      Serial.println("Unassigned IR command");
       break;
   }
 }
 
-// ---- Drive helpers ----
+// ==================================================
+// SERIAL INPUT
+// ==================================================
 
-void startBraking(DriveState next) {
-  driveState   = next;
-  brakeStartMs = millis();
-  lastRampMs   = millis();
-  applyBrake();
+void executeSerial(char* cmd) {
+
+  if (strcmp(cmd, "FWD") == 0) {
+    forward();
+  }
+  else if (strcmp(cmd, "REV") == 0 ||
+           strcmp(cmd, "BACK") == 0) {
+    reverse();
+  }
+  else if (strcmp(cmd, "LEFT") == 0) {
+    turnLeft();
+  }
+  else if (strcmp(cmd, "RIGHT") == 0) {
+    turnRight();
+  }
+  else if (strcmp(cmd, "STOP") == 0) {
+    stopDrive();
+  }
+  else if (strcmp(cmd, "UP") == 0) {
+    increaseSpeed();
+  }
+  else if (strcmp(cmd, "DOWN") == 0) {
+    decreaseSpeed();
+  }
+  else if (strncmp(cmd, "SPEED ", 6) == 0) {
+    setSpeed(atoi(cmd + 6));
+  }
+  else if (strcmp(cmd, "STATUS") == 0) {
+    Serial.print("Speed: ");
+    Serial.println(driveSpeed);
+
+    Serial.print("Left direction: ");
+    Serial.println(leftDirection);
+
+    Serial.print("Right direction: ");
+    Serial.println(rightDirection);
+  }
+  else {
+    Serial.println("Unknown command");
+  }
 }
 
-void activateFWD() {
-  allLow();
-  digitalWrite(F_IN2, HIGH);
-  digitalWrite(F_IN4, HIGH);
-  digitalWrite(R_IN1, HIGH);
-  digitalWrite(R_IN4, HIGH);
-  driveState = STATE_FWD;
+void handleSerial() {
+
+  // Process one character per loop to
+  // minimize disruption to software PWM.
+  if (!Serial.available()) {
+    return;
+  }
+
+  char c = Serial.read();
+
+  if (c == '\r') {
+    return;
+  }
+
+  if (c == '\n') {
+
+    if (!serialOverflow && serialIndex > 0) {
+      serialBuffer[serialIndex] = '\0';
+      executeSerial(serialBuffer);
+    }
+
+    serialIndex = 0;
+    serialOverflow = false;
+  }
+  else if (!serialOverflow &&
+           serialIndex < sizeof(serialBuffer) - 1) {
+    serialBuffer[serialIndex++] =
+      toupper((unsigned char)c);
+  }
+  else {
+    serialOverflow = true;
+  }
+}
+
+// ==================================================
+// SETUP
+// ==================================================
+
+void setup() {
+
+  for (int i = 0; i < MOTOR_COUNT; i++) {
+    initMotor(*motors[i]);
+  }
+
+  Serial.begin(115200);
+
+  // Disable LED feedback because pin 13
+  // controls the starboard motor driver.
+  IrReceiver.begin(
+    IR_PIN,
+    DISABLE_LED_FEEDBACK
+  );
+
+  pwmStartUs = micros();
   lastRampMs = millis();
-  Serial.println("Running FWD.");
+
+  Serial.println("========================");
+  Serial.println("MOUSE DROID CONTROLLER");
+  Serial.println("========================");
+  Serial.println("Software PWM: 500 Hz");
+  Serial.println("IR remote ready.");
+  Serial.println();
+  Serial.println("REMOTE:");
+  Serial.println("2    - Forward");
+  Serial.println("4    - Left");
+  Serial.println("5    - Stop");
+  Serial.println("6    - Right");
+  Serial.println("8    - Reverse");
+  Serial.println("Up   - Increase speed");
+  Serial.println("Down - Decrease speed");
+  Serial.println();
+  Serial.println("SERIAL:");
+  Serial.println("FWD | REV | LEFT | RIGHT");
+  Serial.println("STOP | UP | DOWN | STATUS");
+  Serial.println("SPEED 0-255");
+  Serial.println();
+
+  setSpeed(DEFAULT_SPEED);
 }
 
-void activateREV() {
-  allLow();
-  digitalWrite(F_IN1, HIGH);
-  digitalWrite(F_IN3, HIGH);
-  digitalWrite(R_IN2, HIGH);
-  digitalWrite(R_IN3, HIGH);
-  driveState = STATE_REV;
-  lastRampMs = millis();
-  Serial.println("Running REV.");
-}
+// ==================================================
+// MAIN LOOP
+// ==================================================
 
-// LEFT/RIGHT assume Motor A (IN1/IN2) = left side, Motor B (IN3/IN4) = right side.
-// If the droid turns the wrong way, swap activateLeft() and activateRight() pin sets.
-void activateLeft() {
-  allLow();
-  digitalWrite(F_IN1, HIGH); // Front-left  REV
-  digitalWrite(F_IN4, HIGH); // Front-right FWD
-  digitalWrite(R_IN2, HIGH); // Rear-left   REV
-  digitalWrite(R_IN4, HIGH); // Rear-right  FWD
-  driveState = STATE_LEFT;
-  lastRampMs = millis();
-  Serial.println("Running LEFT.");
-}
+void loop() {
+  updatePWM();
 
-void activateRight() {
-  allLow();
-  digitalWrite(F_IN2, HIGH); // Front-left  FWD
-  digitalWrite(F_IN3, HIGH); // Front-right REV
-  digitalWrite(R_IN1, HIGH); // Rear-left   FWD
-  digitalWrite(R_IN3, HIGH); // Rear-right  REV
-  driveState = STATE_RIGHT;
-  lastRampMs = millis();
-  Serial.println("Running RIGHT.");
-}
+  handleIR();
+  handleSerial();
 
-// Short-brake: both INs HIGH per motor pair short-circuits the terminals,
-// using back-EMF to resist rotation faster than coasting.
-void applyBrake() {
-  digitalWrite(F_IN1, HIGH); digitalWrite(F_IN2, HIGH);
-  digitalWrite(F_IN3, HIGH); digitalWrite(F_IN4, HIGH);
-  digitalWrite(R_IN1, HIGH); digitalWrite(R_IN2, HIGH);
-  digitalWrite(R_IN3, HIGH); digitalWrite(R_IN4, HIGH);
-}
-
-void allLow() {
-  digitalWrite(F_IN1, LOW); digitalWrite(F_IN2, LOW);
-  digitalWrite(F_IN3, LOW); digitalWrite(F_IN4, LOW);
-  digitalWrite(R_IN1, LOW); digitalWrite(R_IN2, LOW);
-  digitalWrite(R_IN3, LOW); digitalWrite(R_IN4, LOW);
-}
-
-void applySpeed() {
-  analogWrite(F_ENA, currentSpeed);
-  analogWrite(F_ENB, currentSpeed);
-  analogWrite(R_ENA, currentSpeed);
-  analogWrite(R_ENB, currentSpeed);
+  updateRamp();
+  updatePWM();
 }
