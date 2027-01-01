@@ -13,3 +13,6 @@ Components used (so far):
 * KY-022 IR Reciever
 * Generic IR remote (w/ CR2025 battery)
 * Zeee 2200 mAh (50C 7.4V 16.28Wh) Polymer Battery
+
+Key dates:
+* 12/31/2026 -- Completed first (successful) full drive. Took it for a spin around the house and the garage without the wheels falling off. Cat wasn't too excited. Happy New Year!
